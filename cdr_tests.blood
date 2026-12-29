@@ -1,0 +1,314 @@
+// Hand-built vectors follow XTypes 1.3 § 7.4 (CDR encapsulation and alignment). None of the
+// `expected` arrays below is produced by the encoder under test.
+
+fn encode(rep: blood_cdr.Representation, id: i32, value: i32, text: str, bound: u64) -> Vec<u8> fails { blood_cdr.Error } {
+    let w = blood_cdr.Writer.new(rep)
+    w.write_i32(id)
+    w.write_i32(value)
+    w.write_string(text, bound)?
+    w.into_vec()
+}
+
+fn decode(data: [u8], bound: u64) -> (i32, i32, str) fails { blood_cdr.Error } {
+    let r = blood_cdr.Reader.new(data)?
+    let id = r.read_i32()?
+    let value = r.read_i32()?
+    let text = r.read_string(bound)?
+    r.expect_end()?
+    (id, value, text)
+}
+
+fn round_trip(rep: blood_cdr.Representation, id: i32, value: i32, text: str, bound: u64) fails { blood_cdr.Error } {
+    let bytes = encode(rep, id, value, text, bound)?
+    let (id2, value2, text2) = decode(bytes, bound)?
+    assert id2 == id
+    assert value2 == value
+    assert text2 == text
+}
+
+/// `{ i8 a; i64 b; i16 c; i32 d }`: every alignment case of XCDR1 in one struct.
+fn encode_layout(rep: blood_cdr.Representation, a: i8, b: i64, c: i16, d: i32) -> Vec<u8> {
+    let w = blood_cdr.Writer.new(rep)
+    w.write_i8(a)
+    w.write_i64(b)
+    w.write_i16(c)
+    w.write_i32(d)
+    w.into_vec()
+}
+
+fn decode_layout(data: [u8]) -> (i8, i64, i16, i32) fails { blood_cdr.Error } {
+    let r = blood_cdr.Reader.new(data)?
+    let a = r.read_i8()?
+    let b = r.read_i64()?
+    let c = r.read_i16()?
+    let d = r.read_i32()?
+    r.expect_end()?
+    (a, b, c, d)
+}
+
+test "XCDR1 little-endian vector: 20 bytes, byte for byte and field by field" {
+    // CDR_LE encapsulation (00 01 00 00), i32 id = 7, i32 value = 70, string<8> "abc" whose
+    // length 4 counts the terminating NUL.
+    let expected: [u8; 20] = b"\x00\x01\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04\x00\x00\x00abc\x00"
+    let got = encode(.LittleEndian, 7, 70, "abc", 8)?
+    assert got.len() == 20
+    assert std.bytes.eq(got, expected)
+    assert got[0] == 0 && got[1] == 1 && got[2] == 0 && got[3] == 0
+    assert got[4] == 7 && got[5] == 0 && got[6] == 0 && got[7] == 0
+    assert got[8] == 70 && got[9] == 0 && got[10] == 0 && got[11] == 0
+    assert got[12] == 4 && got[13] == 0 && got[14] == 0 && got[15] == 0
+    assert got[16] == 'a' && got[17] == 'b' && got[18] == 'c' && got[19] == 0
+    // Decoding the hand-built bytes recovers every field.
+    let r = blood_cdr.Reader.new(expected)?
+    assert r.representation() == blood_cdr.Representation.LittleEndian
+    assert r.read_i32()? == 7
+    assert r.read_i32()? == 70
+    assert r.read_string(8)? == "abc"
+    assert r.remaining() == 0
+}
+
+test "XCDR1 big-endian vector: 20 bytes, byte for byte" {
+    let expected: [u8; 20] = b"\x00\x00\x00\x00\x00\x00\x00\x07\x00\x00\x00\x46\x00\x00\x00\x04abc\x00"
+    let got = encode(.BigEndian, 7, 70, "abc", 8)?
+    assert got.len() == 20
+    assert std.bytes.eq(got, expected)
+    let r = blood_cdr.Reader.new(expected)?
+    assert r.representation() == blood_cdr.Representation.BigEndian
+    let (id, value, text) = decode(expected, 8)?
+    assert id == 7 && value == 70 && text == "abc"
+}
+
+test "negative values, empty string, exact bound and multibyte text round trip in both representations" {
+    let reps: [blood_cdr.Representation; 2] = [blood_cdr.Representation.LittleEndian, blood_cdr.Representation.BigEndian]
+    for rep in reps {
+        round_trip(rep, -1, -70, "", 8)?
+        round_trip(rep, std.i32.MIN, std.i32.MAX, "", 1)?
+        round_trip(rep, std.i32.MAX, std.i32.MIN, "abcdefg", 8)?
+        round_trip(rep, 0, 1, "héllo", 8)?
+        round_trip(rep, 123456789, -987654321, "a\u{e9}\u{4e2d}\u{1f600}", 64)?
+    }
+}
+
+test "a string above its bound is refused before anything is written" {
+    let w = blood_cdr.Writer.new(.LittleEndian)
+    let before = w.len()
+    let outcome: Result<(), blood_cdr.Error> = try w.write_string("abcdefgh", 8)
+    match outcome {
+        .Err(e) => assert e is .BoundExceeded { len: 9, bound: 8, .. },
+        .Ok(_) => assert false,
+    }
+    assert w.len() == before
+    let nul: Result<(), blood_cdr.Error> = try w.write_string("a\x00b", 8)
+    match nul {
+        .Err(e) => assert e is .EmbeddedNul { at: 9 },
+        .Ok(_) => assert false,
+    }
+    assert w.len() == before
+}
+
+test "a missing terminator is rejected at its offset" {
+    let bytes: [u8; 12] = b"\x00\x01\x00\x00\x04\x00\x00\x00abcd"
+    let outcome: Result<str, blood_cdr.Error> = try {
+        let r = blood_cdr.Reader.new(bytes)?
+        r.read_string(8)?
+    }
+    match outcome {
+        .Err(e) => assert e is .UnterminatedString { at: 11 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "an embedded NUL is rejected before its terminator" {
+    let bytes: [u8; 13] = b"\x00\x01\x00\x00\x05\x00\x00\x00ab\x00c\x00"
+    let outcome: Result<str, blood_cdr.Error> = try {
+        let r = blood_cdr.Reader.new(bytes)?
+        r.read_string(8)?
+    }
+    match outcome {
+        .Err(e) => assert e is .EmbeddedNul { at: 10 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "a length below the NUL terminator is impossible" {
+    let bytes: [u8; 8] = b"\x00\x01\x00\x00\x00\x00\x00\x00"
+    let outcome: Result<str, blood_cdr.Error> = try {
+        let r = blood_cdr.Reader.new(bytes)?
+        r.read_string(8)?
+    }
+    match outcome {
+        .Err(e) => assert e is .InvalidLength { at: 4, len: 0 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "a length above the bound is refused on decode without reading the bytes" {
+    let bytes: [u8; 17] = b"\x00\x01\x00\x00\x09\x00\x00\x00abcdefgh\x00"
+    let outcome: Result<str, blood_cdr.Error> = try {
+        let r = blood_cdr.Reader.new(bytes)?
+        r.read_string(8)?
+    }
+    match outcome {
+        .Err(e) => assert e is .BoundExceeded { at: 4, len: 9, bound: 8 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "an impossible length is refused as truncated before any allocation" {
+    let bytes: [u8; 8] = b"\x00\x01\x00\x00\xff\xff\xff\xff"
+    let outcome: Result<str, blood_cdr.Error> = try {
+        let r = blood_cdr.Reader.new(bytes)?
+        r.read_string(4294967295)?
+    }
+    match outcome {
+        .Err(e) => assert e is .Truncated { at: 8, needed: 4294967295 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "invalid UTF-8 inside a string is rejected" {
+    let bytes: [u8; 11] = b"\x00\x01\x00\x00\x03\x00\x00\x00\xff\xfe\x00"
+    let outcome: Result<str, blood_cdr.Error> = try {
+        let r = blood_cdr.Reader.new(bytes)?
+        r.read_string(8)?
+    }
+    match outcome {
+        .Err(e) => assert e is .InvalidUtf8 { at: 8 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "an unknown representation or nonzero options is rejected" {
+    let cdr2: [u8; 4] = b"\x00\x06\x00\x00"
+    let outcome: Result<blood_cdr.Reader, blood_cdr.Error> = try blood_cdr.Reader.new(cdr2)
+    match outcome {
+        .Err(e) => assert e is .UnknownRepresentation { at: 0, id: 6 },
+        .Ok(_) => assert false,
+    }
+    let odd: [u8; 4] = b"\x00\x02\x00\x00"
+    let outcome2: Result<blood_cdr.Reader, blood_cdr.Error> = try blood_cdr.Reader.new(odd)
+    match outcome2 {
+        .Err(e) => assert e is .UnknownRepresentation { id: 2, .. },
+        .Ok(_) => assert false,
+    }
+    let opts: [u8; 8] = b"\x00\x01\x00\x01\x00\x00\x00\x00"
+    let outcome3: Result<blood_cdr.Reader, blood_cdr.Error> = try blood_cdr.Reader.new(opts)
+    match outcome3 {
+        .Err(e) => assert e is .InvalidOptions { at: 2, options: 1 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "every truncation of the 20-byte vector is rejected as Truncated" {
+    let full = encode(.LittleEndian, 7, 70, "abc", 8)?
+    assert full.len() == 20
+    for cut in 0..20 {
+        let outcome: Result<(i32, i32, str), blood_cdr.Error> = try decode(full[..cut], 8)
+        match outcome {
+            .Err(e) => assert e is .Truncated { .. },
+            .Ok(_) => assert false,
+        }
+    }
+}
+
+test "bytes after the last member are reported" {
+    let full = encode(.BigEndian, 7, 70, "abc", 8)?
+    full.push(0)
+    let outcome: Result<(i32, i32, str), blood_cdr.Error> = try decode(full, 8)
+    match outcome {
+        .Err(e) => assert e is .TrailingBytes { at: 20, count: 1 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "struct with non-trivial alignment: exact layout and round trip" {
+    // Body offsets: a@0, 7 pad, b@8, c@16, 2 pad, d@20 → 24 body bytes, 28 with the header.
+    let le = encode_layout(.LittleEndian, -5, 0x0102030405060708, -2, 0x0A0B0C0D)
+    let expected_le: [u8; 28] = b"\x00\x01\x00\x00\xfb\x00\x00\x00\x00\x00\x00\x00\x08\x07\x06\x05\x04\x03\x02\x01\xfe\xff\x00\x00\x0d\x0c\x0b\x0a"
+    assert le.len() == 28
+    assert std.bytes.eq(le, expected_le)
+    let be = encode_layout(.BigEndian, -5, 0x0102030405060708, -2, 0x0A0B0C0D)
+    let expected_be: [u8; 28] = b"\x00\x00\x00\x00\xfb\x00\x00\x00\x00\x00\x00\x00\x01\x02\x03\x04\x05\x06\x07\x08\xff\xfe\x00\x00\x0a\x0b\x0c\x0d"
+    assert std.bytes.eq(be, expected_be)
+    let (a1, b1, c1, d1) = decode_layout(expected_le)?
+    assert a1 == -5 && b1 == 0x0102030405060708 && c1 == -2 && d1 == 0x0A0B0C0D
+    let (a2, b2, c2, d2) = decode_layout(expected_be)?
+    assert a2 == -5 && b2 == 0x0102030405060708 && c2 == -2 && d2 == 0x0A0B0C0D
+}
+
+test "sequence lengths fit in 32 bits" {
+    let w = blood_cdr.Writer.new(.LittleEndian)
+    w.write_sequence_len(3)?
+    w.write_u32(1)
+    w.write_u32(2)
+    w.write_u32(3)
+    let bytes = w.into_vec()
+    assert bytes.len() == 20
+    let r = blood_cdr.Reader.new(bytes)?
+    assert r.read_sequence_len()? == 3
+    assert r.read_u32()? == 1 && r.read_u32()? == 2 && r.read_u32()? == 3
+    r.expect_end()?
+    let w2 = blood_cdr.Writer.new(.LittleEndian)
+    let outcome: Result<(), blood_cdr.Error> = try w2.write_sequence_len(4294967296)
+    match outcome {
+        .Err(e) => assert e is .LengthTooLarge { len: 4294967296 },
+        .Ok(_) => assert false,
+    }
+}
+
+test "bool and small integers round trip in both representations" {
+    let reps: [blood_cdr.Representation; 2] = [blood_cdr.Representation.LittleEndian, blood_cdr.Representation.BigEndian]
+    for rep in reps {
+        let w = blood_cdr.Writer.new(rep)
+        w.write_bool(true)
+        w.write_bool(false)
+        w.write_u8(255)
+        w.write_i8(-128)
+        w.write_u16(65535)
+        w.write_i16(-32768)
+        w.write_u64(std.u64.MAX)
+        w.write_i64(std.i64.MIN)
+        let r = blood_cdr.Reader.new(w.view_of())?
+        assert r.read_bool()? == true
+        assert r.read_bool()? == false
+        assert r.read_u8()? == 255
+        assert r.read_i8()? == -128
+        assert r.read_u16()? == 65535
+        assert r.read_i16()? == -32768
+        assert r.read_u64()? == std.u64.MAX
+        assert r.read_i64()? == std.i64.MIN
+        r.expect_end()?
+    }
+}
+
+/// Text without NUL built from the tape; one run in two appends a multibyte character.
+fn tape_text(mut t: std.Tape) -> str fails { std.Malformed } {
+    let n = t.pick(62)
+    let buf = std.bytes.Bytes.with_capacity(64)
+    for i in 0..n {
+        buf.push_byte('a' + t.pick(26).to_u8())
+    }
+    if t.bool() {
+        buf.push_str("\u{e9}")
+    }
+    buf.to_str()?
+}
+
+test "random samples round trip and every truncation of them fails" (seed: u64, mut t: std.Tape) {
+    let id = t.int_span(-2147483648, 2147483647).to_i32()
+    let value = t.int_span(-2147483648, 2147483647).to_i32()
+    let text = tape_text(mut t)?
+    let bound = text.len() + 1 + t.pick(10)
+    let reps: [blood_cdr.Representation; 2] = [blood_cdr.Representation.LittleEndian, blood_cdr.Representation.BigEndian]
+    for rep in reps {
+        let bytes = encode(rep, id, value, text, bound)?
+        let (id2, value2, text2) = decode(bytes, bound)?
+        assert id2 == id && value2 == value && text2 == text
+        let cut = t.pick(bytes.len())
+        let outcome: Result<(i32, i32, str), blood_cdr.Error> = try decode(bytes[..cut], bound)
+        match outcome {
+            .Err(e) => assert e is .Truncated { .. },
+            .Ok(_) => assert false,
+        }
+    }
+}

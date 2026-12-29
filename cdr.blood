@@ -1,0 +1,346 @@
+namespace blood_cdr
+
+/// Encapsulation identifier of a CDR stream (XTypes 1.3 § 7.4): the first two bytes,
+/// read big-endian on the wire: `0x0000` is CDR_BE, `0x0001` is CDR_LE.
+@derive(Copy, Eq, Show)
+pub enum Representation {
+    BigEndian
+    LittleEndian
+}
+
+/// Bytes of the encapsulation header: representation (2) + options (2).
+pub const HEADER_BYTES: u64 = 4
+
+/// Everything a CDR read can reject. Each variant names the stream offset `at` where the
+/// problem starts, so a caller can log it without re-decoding.
+@derive(Copy, Show)
+pub enum Error {
+    /// The stream ended at `at` while `needed` more bytes were required.
+    Truncated { at: u64, needed: u64 }
+    /// A length prefix that cannot be valid (a CDR string counts at least its NUL).
+    InvalidLength { at: u64, len: u64 }
+    /// A bounded string whose length (NUL included) exceeds the declared bound.
+    BoundExceeded { at: u64, len: u64, bound: u64 }
+    /// A string whose last byte is not NUL.
+    UnterminatedString { at: u64 }
+    /// A string carrying a NUL before its terminator.
+    EmbeddedNul { at: u64 }
+    /// Bytes that are not valid UTF-8.
+    InvalidUtf8 { at: u64 }
+    /// The first two bytes are neither CDR_BE nor CDR_LE (XCDR2 arrives in a later release).
+    UnknownRepresentation { at: u64, id: u16 }
+    /// The encapsulation options are not zero.
+    InvalidOptions { at: u64, options: u16 }
+    /// Bytes left after the last member of a strict read.
+    TrailingBytes { at: u64, count: u64 }
+    /// A sequence length above what a 32-bit prefix can carry.
+    LengthTooLarge { len: u64 }
+}
+
+/// Pads `buf` with zero bytes until its end sits at a multiple of `alignment` counted from the
+/// start of the body (XCDR1 aligns every primitive to its size from the body start).
+priv fn pad(mut buf: std.bytes.Bytes, alignment: u64) {
+    while (buf.len() - HEADER_BYTES) % alignment != 0 {
+        buf.push_byte(0)
+    }
+}
+
+/// Grows a CDR stream: encapsulation header, then members aligned from the body start.
+pub struct Writer {
+    buf: std.bytes.Bytes,
+    rep: Representation,
+}
+
+pub fn Writer.new(rep: Representation) -> Writer {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    match rep {
+        .LittleEndian => buf.push_u16_be(1),
+        .BigEndian => buf.push_u16_be(0),
+    }
+    buf.push_u16_be(0)
+    Writer { buf, rep }
+}
+
+/// The stream so far (encapsulation header included).
+pub fn Writer.view_of(w: Writer) -> [u8] {
+    w.buf.view_of()
+}
+
+/// Ends the stream and hands out its bytes.
+pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
+    std.bytes.Bytes.into_vec(move w.buf)
+}
+
+/// Bytes written so far, header included.
+pub fn Writer.len(w: Writer) -> u64 {
+    w.buf.len()
+}
+
+pub fn Writer.representation(w: Writer) -> Representation {
+    w.rep
+}
+
+/// Pads to `alignment` from the body start.
+pub fn Writer.align(mut w: Writer, alignment: u64) {
+    pad(mut w.buf, alignment)
+}
+
+pub fn Writer.write_u8(mut w: Writer, v: u8) {
+    w.buf.push_byte(v)
+}
+
+pub fn Writer.write_i8(mut w: Writer, v: i8) {
+    w.buf.push_byte(v.to_u8())
+}
+
+pub fn Writer.write_bool(mut w: Writer, v: bool) {
+    w.buf.push_byte(if v { 1 } else { 0 })
+}
+
+pub fn Writer.write_u16(mut w: Writer, v: u16) {
+    pad(mut w.buf, 2)
+    match w.rep {
+        .LittleEndian => w.buf.push_u16_le(v),
+        .BigEndian => w.buf.push_u16_be(v),
+    }
+}
+
+pub fn Writer.write_i16(mut w: Writer, v: i16) {
+    Writer.write_u16(mut w, v.to_u16())
+}
+
+pub fn Writer.write_u32(mut w: Writer, v: u32) {
+    pad(mut w.buf, 4)
+    match w.rep {
+        .LittleEndian => w.buf.push_u32_le(v),
+        .BigEndian => w.buf.push_u32_be(v),
+    }
+}
+
+pub fn Writer.write_i32(mut w: Writer, v: i32) {
+    Writer.write_u32(mut w, v.to_u32())
+}
+
+pub fn Writer.write_u64(mut w: Writer, v: u64) {
+    pad(mut w.buf, 8)
+    match w.rep {
+        .LittleEndian => w.buf.push_u64_le(v),
+        .BigEndian => w.buf.push_u64_be(v),
+    }
+}
+
+pub fn Writer.write_i64(mut w: Writer, v: i64) {
+    Writer.write_u64(mut w, v.to_u64())
+}
+
+/// Writes `s` as a CDR string: a 32-bit length counting the terminating NUL, the UTF-8 bytes,
+/// then NUL. `bound` is the IDL bound: at most `bound - 1` characters. Fails before writing
+/// anything when the string cannot fit.
+pub fn Writer.write_string(mut w: Writer, s: str, bound: u64) fails { Error } {
+    let len = s.len() + 1
+    if len > bound {
+        fail Error.BoundExceeded { at: w.buf.len(), len, bound }
+    }
+    for i in 0..s.len() {
+        if s.byte(i) == 0 {
+            fail Error.EmbeddedNul { at: w.buf.len() + 4 + i }
+        }
+    }
+    Writer.write_u32(mut w, len.to_u32())
+    w.buf.push_str(s)
+    w.buf.push_byte(0)
+}
+
+/// Writes the 32-bit element count of a sequence.
+pub fn Writer.write_sequence_len(mut w: Writer, len: u64) fails { Error } {
+    if len > 4294967295 {
+        fail Error.LengthTooLarge { len }
+    }
+    Writer.write_u32(mut w, len.to_u32())
+}
+
+/// Reads a CDR stream. Borrows the caller's buffer, which must outlive the reader.
+@derive(Copy)
+pub struct Reader {
+    inner: std.bytes.Reader,
+    rep: Representation,
+}
+
+/// Reads the encapsulation header. Only XCDR1 identifiers and zero options are accepted.
+pub fn Reader.new(data: [u8]) -> Reader fails { Error } {
+    let inner = std.bytes.Reader.new(data)
+    let rep = match inner.u16_be() {
+        .Some(0) => Representation.BigEndian,
+        .Some(1) => Representation.LittleEndian,
+        .Some(id) => fail Error.UnknownRepresentation { at: 0, id },
+        .None => fail Error.Truncated { at: 0, needed: 2 },
+    }
+    match inner.u16_be() {
+        .Some(0) => (),
+        .Some(options) => fail Error.InvalidOptions { at: 2, options },
+        .None => fail Error.Truncated { at: 2, needed: 2 },
+    }
+    Reader { inner, rep }
+}
+
+pub fn Reader.representation(r: Reader) -> Representation {
+    r.rep
+}
+
+/// Bytes consumed so far, header included.
+pub fn Reader.pos(r: Reader) -> u64 {
+    r.inner.pos()
+}
+
+/// Bytes left before the end of the buffer.
+pub fn Reader.remaining(r: Reader) -> u64 {
+    r.inner.remaining()
+}
+
+/// Skips the padding that precedes a member of `alignment` bytes.
+priv fn skip_pad(mut r: Reader, alignment: u64) fails { Error } {
+    let body = r.inner.pos() - HEADER_BYTES
+    let rem = body % alignment
+    let pad_bytes = if rem == 0 { 0 } else { alignment - rem }
+    if r.inner.remaining() < pad_bytes {
+        fail Error.Truncated { at: r.inner.pos(), needed: pad_bytes }
+    }
+    let _ = r.inner.skip(pad_bytes)
+}
+
+pub fn Reader.read_u8(mut r: Reader) -> u8 fails { Error } {
+    match r.inner.u8() {
+        .Some(v) => v,
+        .None => fail Error.Truncated { at: r.inner.pos(), needed: 1 },
+    }
+}
+
+pub fn Reader.read_i8(mut r: Reader) -> i8 fails { Error } {
+    Reader.read_u8(mut r)?.to_i8()
+}
+
+pub fn Reader.read_bool(mut r: Reader) -> bool fails { Error } {
+    Reader.read_u8(mut r)? != 0
+}
+
+pub fn Reader.read_u16(mut r: Reader) -> u16 fails { Error } {
+    skip_pad(mut r, 2)?
+    if r.inner.remaining() < 2 {
+        fail Error.Truncated { at: r.inner.pos(), needed: 2 }
+    }
+    let v = match r.rep {
+        .LittleEndian => r.inner.u16_le(),
+        .BigEndian => r.inner.u16_be(),
+    }
+    match v {
+        .Some(x) => x,
+        .None => fail Error.Truncated { at: r.inner.pos(), needed: 2 },
+    }
+}
+
+pub fn Reader.read_i16(mut r: Reader) -> i16 fails { Error } {
+    Reader.read_u16(mut r)?.to_i16()
+}
+
+pub fn Reader.read_u32(mut r: Reader) -> u32 fails { Error } {
+    skip_pad(mut r, 4)?
+    if r.inner.remaining() < 4 {
+        fail Error.Truncated { at: r.inner.pos(), needed: 4 }
+    }
+    let v = match r.rep {
+        .LittleEndian => r.inner.u32_le(),
+        .BigEndian => r.inner.u32_be(),
+    }
+    match v {
+        .Some(x) => x,
+        .None => fail Error.Truncated { at: r.inner.pos(), needed: 4 },
+    }
+}
+
+pub fn Reader.read_i32(mut r: Reader) -> i32 fails { Error } {
+    Reader.read_u32(mut r)?.to_i32()
+}
+
+pub fn Reader.read_u64(mut r: Reader) -> u64 fails { Error } {
+    skip_pad(mut r, 8)?
+    if r.inner.remaining() < 8 {
+        fail Error.Truncated { at: r.inner.pos(), needed: 8 }
+    }
+    let v = match r.rep {
+        .LittleEndian => r.inner.u64_le(),
+        .BigEndian => r.inner.u64_be(),
+    }
+    match v {
+        .Some(x) => x,
+        .None => fail Error.Truncated { at: r.inner.pos(), needed: 8 },
+    }
+}
+
+pub fn Reader.read_i64(mut r: Reader) -> i64 fails { Error } {
+    Reader.read_u64(mut r)?.to_i64()
+}
+
+/// Reads a CDR string bounded by `bound` (NUL included). Every check happens before any
+/// allocation: length prefix against the bound and the remaining bytes, terminator, interior
+/// NUL, then UTF-8 validation, and only then the text is built.
+pub fn Reader.read_string(mut r: Reader, bound: u64) -> str fails { Error } {
+    skip_pad(mut r, 4)?
+    let len_at = r.inner.pos()
+    if r.inner.remaining() < 4 {
+        fail Error.Truncated { at: len_at, needed: 4 }
+    }
+    let raw = match r.rep {
+        .LittleEndian => r.inner.u32_le(),
+        .BigEndian => r.inner.u32_be(),
+    }
+    let len = match raw {
+        .Some(x) => x.to_u64(),
+        .None => fail Error.Truncated { at: len_at, needed: 4 },
+    }
+    if len < 1 {
+        fail Error.InvalidLength { at: len_at, len }
+    }
+    if len > bound {
+        fail Error.BoundExceeded { at: len_at, len, bound }
+    }
+    let data_at = r.inner.pos()
+    if len > r.inner.remaining() {
+        fail Error.Truncated { at: data_at, needed: len }
+    }
+    let bytes = match r.inner.take(len) {
+        .Some(b) => b,
+        .None => fail Error.Truncated { at: data_at, needed: len },
+    }
+    if bytes[len - 1] != 0 {
+        fail Error.UnterminatedString { at: data_at + len - 1 }
+    }
+    for i in 0..len - 1 {
+        if bytes[i] == 0 {
+            fail Error.EmbeddedNul { at: data_at + i }
+        }
+    }
+    let text = bytes[..len - 1]
+    try {
+        std.bytes.validate_utf8(text)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { at: data_at },
+    }
+    try {
+        std.text.from_utf8_slice(text)?
+    } catch {
+        std.Malformed { .. } => fail Error.InvalidUtf8 { at: data_at },
+    }
+}
+
+/// Reads the 32-bit element count of a sequence.
+pub fn Reader.read_sequence_len(mut r: Reader) -> u64 fails { Error } {
+    Reader.read_u32(mut r)?.to_u64()
+}
+
+/// Fails when bytes remain after the last member of the stream.
+pub fn Reader.expect_end(r: Reader) fails { Error } {
+    let left = r.inner.remaining()
+    if left != 0 {
+        fail Error.TrailingBytes { at: r.inner.pos(), count: left }
+    }
+}
