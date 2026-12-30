@@ -11,6 +11,11 @@ pub enum Representation {
 /// Bytes of the encapsulation header: representation (2) + options (2).
 pub const HEADER_BYTES: u64 = 4
 
+/// The two low bits of the options field: how many octets the payload needs after its end to
+/// reach the next four-octet boundary (XTypes 1.3 § 7.6.3.1.2). A writer sets them, a reader
+/// takes them as given; CycloneDDS writes them in every sample.
+pub const PADDING_MASK: u16 = 3
+
 /// Everything a CDR read can reject. Each variant names the stream offset `at` where the
 /// problem starts, so a caller can log it without re-decoding.
 @derive(Copy, Show)
@@ -29,7 +34,7 @@ pub enum Error {
     InvalidUtf8 { at: u64 }
     /// The first two bytes are neither CDR_BE nor CDR_LE (XCDR2 arrives in a later release).
     UnknownRepresentation { at: u64, id: u16 }
-    /// The encapsulation options are not zero.
+    /// The encapsulation options carry a bit other than the padding count.
     InvalidOptions { at: u64, options: u16 }
     /// Bytes left after the last member of a strict read.
     TrailingBytes { at: u64, count: u64 }
@@ -66,9 +71,16 @@ pub fn Writer.view_of(w: Writer) -> [u8] {
     w.buf.view_of()
 }
 
-/// Ends the stream and hands out its bytes.
+/// Ends the stream and hands out its bytes. The options of the header say how many octets the
+/// payload needs after its end to reach the next four-octet boundary (XTypes 1.3 § 7.6.3.1.2);
+/// the payload itself is left as written.
 pub fn Writer.into_vec(move w: Writer) -> Vec<u8> {
-    std.bytes.Bytes.into_vec(move w.buf)
+    let out = std.bytes.Bytes.into_vec(move w.buf)
+    let short = (out.len() - HEADER_BYTES) % 4
+    let padding = if short == 0 { 0 } else { 4 - short }
+    out[2] = 0
+    out[3] = padding.to_u8()
+    out
 }
 
 /// Bytes written so far, header included.
@@ -164,9 +176,12 @@ pub fn Writer.write_sequence_len(mut w: Writer, len: u64) fails { Error } {
 pub struct Reader {
     inner: std.bytes.Reader,
     rep: Representation,
+    padding: u16,
 }
 
-/// Reads the encapsulation header. Only XCDR1 identifiers and zero options are accepted.
+/// Reads the encapsulation header. Only XCDR1 identifiers are accepted. Of the options, only
+/// the padding count may be set (XTypes 1.3 § 7.6.3.1.2): CycloneDDS writes it in every sample,
+/// and a reader that insists on zero refuses every one of them. Any other bit is an error.
 pub fn Reader.new(data: [u8]) -> Reader fails { Error } {
     let inner = std.bytes.Reader.new(data)
     let rep = match inner.u16_be() {
@@ -175,12 +190,22 @@ pub fn Reader.new(data: [u8]) -> Reader fails { Error } {
         .Some(id) => fail Error.UnknownRepresentation { at: 0, id },
         .None => fail Error.Truncated { at: 0, needed: 2 },
     }
-    match inner.u16_be() {
-        .Some(0) => (),
-        .Some(options) => fail Error.InvalidOptions { at: 2, options },
+    let padding = match inner.u16_be() {
+        .Some(options) => {
+            if options & 0xfffc != 0 {
+                fail Error.InvalidOptions { at: 2, options }
+            }
+            options & PADDING_MASK
+        },
         .None => fail Error.Truncated { at: 2, needed: 2 },
     }
-    Reader { inner, rep }
+    Reader { inner, rep, padding }
+}
+
+/// The padding the header announces: 0 to 3 octets the payload needs after its end to reach the
+/// next four-octet boundary (XTypes 1.3 § 7.6.3.1.2).
+pub fn Reader.padding(r: Reader) -> u16 {
+    r.padding
 }
 
 pub fn Reader.representation(r: Reader) -> Representation {

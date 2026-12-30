@@ -6,6 +6,17 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+## [0.1.1] - 2026-12-30
+
+### Fixed
+- The two low bits of the encapsulation options are the padding count — how many octets the
+  payload needs after its end to reach the next four-octet boundary (XTypes 1.3 § 7.6.3.1.2).
+  `Reader.new` refused any option but zero, and CycloneDDS writes the count in every sample
+  (`00 01 00 02` for an 18-octet payload), so every sample from it failed with `InvalidOptions`.
+  The reader now accepts a padding count and refuses any other option bit; `Writer.into_vec`
+  sets the count as the clause asks, without padding the payload; `Reader.padding` and
+  `PADDING_MASK` are public. Found against CycloneDDS 0.11 in the BloodDDS interoperability lab.
+
 ## [0.1.0] - 2026-12-29
 
 ### Added

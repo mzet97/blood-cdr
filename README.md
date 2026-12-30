@@ -13,7 +13,7 @@ The package is pre-alpha: the API can change until 1.0. See [CHANGELOG.md](CHANG
 ## Install
 
 ```sh
-blood pkg add github:mzet97/blood-cdr@v0.1.0 --name blood_cdr
+blood pkg add github:mzet97/blood-cdr@v0.1.1 --name blood_cdr
 blood pkg lock
 ```
 
@@ -36,9 +36,13 @@ r.expect_end()?                // fails if bytes remain
 
 ## What it does
 
-- **Encapsulation:** `CDR_BE` (`00 00 00 00`) and `CDR_LE` (`00 01 00 00`); the two option
-  bytes must be zero. Any other identifier (including the XCDR2 ones until that lands) fails
-  `Error.UnknownRepresentation`.
+- **Encapsulation:** `CDR_BE` (`00 00 00 00`) and `CDR_LE` (`00 01 00 00`). Of the two option
+  bytes only the padding count may be set — the two low bits say how many octets the payload
+  needs after its end to reach the next four-octet boundary (XTypes 1.3 § 7.6.3.1.2); the
+  writer sets them in `into_vec` and the reader hands them out as `Reader.padding()`.
+  CycloneDDS writes them in every sample. Any other option bit fails
+  `Error.InvalidOptions`; any other identifier (including the XCDR2 ones until that lands)
+  fails `Error.UnknownRepresentation`.
 - **Alignment:** every primitive is aligned to its size counted from the start of the body,
   after the four header bytes, exactly as XCDR1 prescribes.
 - **Scalars:** `u8 i8 bool u16 i16 u32 i32 u64 i64` in both representations, sequence lengths
