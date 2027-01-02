@@ -185,10 +185,10 @@ test "an unknown representation or options beyond the padding bits is rejected" 
         .Err(e) => assert e is .UnknownRepresentation { at: 0, id: 6 },
         .Ok(_) => assert false,
     }
-    let odd: [u8; 4] = b"\x00\x02\x00\x00"
+    let odd: [u8; 4] = b"\x00\x04\x00\x00"
     let outcome2: Result<blood_cdr.Reader, blood_cdr.Error> = try blood_cdr.Reader.new(odd)
     match outcome2 {
-        .Err(e) => assert e is .UnknownRepresentation { id: 2, .. },
+        .Err(e) => assert e is .UnknownRepresentation { id: 4, .. },
         .Ok(_) => assert false,
     }
     // Any other option bit is still refused.
@@ -341,5 +341,60 @@ test "random samples round trip and every truncation of them fails" (seed: u64, 
             .Err(e) => assert e is .Truncated { .. },
             .Ok(_) => assert false,
         }
+    }
+}
+
+test "XCDR2: the encapsulation ids 0x0002 and 0x0003 ride the header, and a final struct's members encode exactly as XCDR1's" {
+    // § 7.4.4.2: the representation id says XCDR2; the members of a final type follow the
+    // XCDR1 layout (§ 7.4.4.1's "final" row).
+    let w = blood_cdr.Writer.new(.Xcdr2LittleEndian)
+    w.write_i32(7)
+    w.write_string("abc", 8)?
+    let bytes = w.into_vec()
+    // 00 03 00 00 | 07 00 00 00 | 04 00 00 00 | 61 62 63 00 — sixteen octets, none of
+    // padding: the string ends on the boundary.
+    let want: Vec<u8> = [0u8, 3, 0, 0, 7, 0, 0, 0, 4, 0, 0, 0, 97, 98, 99, 0].to_vec()
+    assert std.bytes.eq(bytes, want)
+    let r = blood_cdr.Reader.new(bytes)?
+    assert blood_cdr.Reader.representation(r) == blood_cdr.Representation.Xcdr2LittleEndian
+    assert r.read_i32()? == 7
+    assert r.read_string(8)? == "abc"
+    r.expect_end()?
+    // Big-endian XCDR2: the id 0x0002, the members big-endian.
+    let wb = blood_cdr.Writer.new(.Xcdr2BigEndian)
+    wb.write_i32(7)
+    let bytesb = wb.into_vec()
+    assert bytesb[0] == 0 && bytesb[1] == 2
+    let rb = blood_cdr.Reader.new(bytesb)?
+    assert rb.read_i32()? == 7
+}
+
+test "XCDR2 DHEADER and EMHEADER round trip, with and without the size emheadered" {
+    let w = blood_cdr.Writer.new(.Xcdr2LittleEndian)
+    // The DHEADER after a member that aligns: the writer pads four first.
+    w.write_u8(9)
+    blood_cdr.Writer.write_dheader(mut w, 12)?
+    // EMHEADER without the size bit: id 300, the size 6 riding the three high bits.
+    blood_cdr.Writer.write_emheader(mut w, 300, 6, false)?
+    // EMHEADER with the size bit: id 1, size 200000 follows as its own u32.
+    blood_cdr.Writer.write_emheader(mut w, 1, 200000, true)?
+    let bytes = w.into_vec()
+    let r = blood_cdr.Reader.new(bytes)?
+    assert r.read_u8()? == 9
+    assert r.read_dheader()? == 12
+    let (id, size, em) = r.read_emheader()?
+    assert id == 300 && size == 6 && !em
+    let (id2, size2, em2) = r.read_emheader()?
+    assert id2 == 1 && size2 == 200000 && em2
+    r.expect_end()?
+    // DHEADER and EMHEADER are XCDR2 streams alone: an XCDR1 writer refuses.
+    let w1 = blood_cdr.Writer.new(.LittleEndian)
+    match blood_cdr.Writer.write_dheader(mut w1, 4) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .UnknownRepresentation { .. },
+    }
+    match blood_cdr.Writer.write_emheader(mut w1, 1, 1, false) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e is .UnknownRepresentation { .. },
     }
 }
